@@ -1,0 +1,6 @@
+{
+  "name": "수요처 회수 관리 시스템",
+  "description": "방문 대상 수요처를 입력하고 미회수 소량 수요처와 방문 동선을 관리하는 모바일 최적화 시스템",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": []
+}
