@@ -176,6 +176,26 @@ const minutesToClock = (start: string, offset: number) => {
   return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
 };
 
+const clockToMinutes = (time: string) => {
+  const [hh, mm] = String(time || "00:00").split(":").map(Number);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return 0;
+  return hh * 60 + mm;
+};
+
+const parseTimeSlotStart = (slot?: string) => {
+  const start = String(slot || "").split("~")[0]?.trim();
+  const [hh, mm] = String(start || "").split(":").map(Number);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return null;
+  return hh * 60 + mm;
+};
+
+const parseTimeSlotEnd = (slot?: string) => {
+  const end = String(slot || "").split("~")[1]?.trim();
+  const [hh, mm] = String(end || "").split(":").map(Number);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return null;
+  return hh * 60 + mm;
+};
+
 const getBrowserLocation = (): Promise<LatLng | undefined> => {
   return new Promise((resolve) => {
     if (!navigator.geolocation) return resolve(undefined);
@@ -192,21 +212,36 @@ const routeLabel = (type?: RecommendationType) => {
     case "HABIT_WEEKLY": return "확정 반복";
     case "HABIT_BIWEEKLY": return "확정 반복";
     case "HABIT_THREE_WEEKLY": return "확정 반복";
+    case "HABIT_MONTHLY": return "확정 반복";
     case "HABIT_CANDIDATE": return "반복 후보";
     case "ROUTE_OVERDUE": return "장기 미방문";
     case "ROUTE_SMALL": return "미방문 추천";
     case "DELAY": return "지연 수요처";
+    case "NEW_CUSTOMER": return "신규";
+    case "DEPOT_RETURN": return "지점 복귀";
     case "MANUAL": return "수동 추가";
     default: return "방문 대상";
   }
 };
 
+
+const isFixedHabitType = (type?: RecommendationType) =>
+  type === "HABIT_WEEKLY" ||
+  type === "HABIT_BIWEEKLY" ||
+  type === "HABIT_THREE_WEEKLY" ||
+  type === "HABIT_MONTHLY";
+
+const isHabitCandidateType = (type?: RecommendationType) => type === "HABIT_CANDIDATE";
+
 const badgeClass = (type?: RecommendationType) => {
-  if (type?.startsWith("HABIT")) return "bg-violet-100 text-violet-700";
-  if (type === "ROUTE_OVERDUE") return "bg-rose-100 text-rose-700";
-  if (type === "DELAY") return "bg-orange-100 text-orange-700";
-  if (type === "MANUAL") return "bg-slate-100 text-slate-700";
-  return "bg-amber-100 text-amber-700";
+  if (isFixedHabitType(type)) return "bg-violet-100 text-violet-700 ring-1 ring-violet-200";
+  if (type === "HABIT_CANDIDATE") return "bg-sky-100 text-sky-700 ring-1 ring-sky-200";
+  if (type === "ROUTE_OVERDUE") return "bg-rose-100 text-rose-700 ring-1 ring-rose-200";
+  if (type === "NEW_CUSTOMER") return "bg-emerald-100 text-emerald-700 ring-1 ring-emerald-200";
+  if (type === "DELAY") return "bg-orange-100 text-orange-700 ring-1 ring-orange-200";
+  if (type === "DEPOT_RETURN") return "bg-cyan-100 text-cyan-700 ring-1 ring-cyan-200";
+  if (type === "MANUAL") return "bg-slate-100 text-slate-700 ring-1 ring-slate-200";
+  return "bg-amber-100 text-amber-700 ring-1 ring-amber-200";
 };
 
 const inferPalletType = (itemCode: string, itemName: string) => {
@@ -292,7 +327,7 @@ const parseCycleDiaryRows = (rows: Record<string, unknown>[], sourceLabel: strin
     const recentRecoveryVolume = parseNumber(getCellByHeader(row, ["최근회수량", "RS06_LAST"]));
 
     const key = `${customerCode}-${worksiteSeq}`;
-    const fullName = companyName && storeName ? `${companyName} ${storeName}` : companyName || storeName || key;
+    const fullName = storeName || companyName || key;
     const item: PalletItemStock = {
       itemCode,
       itemName,
@@ -340,6 +375,7 @@ const parseCycleDiaryRows = (rows: Record<string, unknown>[], sourceLabel: strin
           nonVisitFlag: String(getCellByHeader(row, ["장기미방문", "NONN_VIST"])).trim(),
           nonVisitAdviceFlag: String(getCellByHeader(row, ["미방문추천", "NONN_VIST_ADVT"])).trim(),
           delayFlag: String(getCellByHeader(row, ["지연수요처", "DLAY_DEMD"])).trim(),
+          newCustomerFlag: String(getCellByHeader(row, ["신규수요처", "신규", "NEW_DEMD"])).trim(),
           runFlag: String(getCellByHeader(row, ["운영수요처", "RUNN_DEMD"])).trim(),
           palletItems: [],
           assignmentSource: "cycle_diary",
@@ -377,6 +413,10 @@ const parseCycleDiaryRows = (rows: Record<string, unknown>[], sourceLabel: strin
     const demandType = String(customer.demandType ?? "").padStart(2, "0");
     const hasRecoveryStock = Number(customer.recoveryStock ?? 0) > 0;
     const isDemandSite = demandType === "01" || demandType === "1";
+
+    const inboundDays = diffDaysByDateString(customer.recentInboundDate || "", effectiveDataDate);
+    const isNewCustomer = isDemandSite && !customer.recentRecoveryDate && inboundDays >= 0 && inboundDays < 31;
+    customer.newCustomerFlag = customer.newCustomerFlag || (isNewCustomer ? "신규" : "");
 
     if (hasRecoveryStock && isDemandSite && days > 90) {
       customer.nonVisitFlag = "장기";
@@ -434,7 +474,7 @@ const parseRecoveryHistoryRows = (rows: Record<string, unknown>[], sourceLabel: 
       return;
     }
 
-    const fullName = companyName && storeName ? `${companyName} ${storeName}` : companyName || storeName || `${customerCode}-${worksiteSeq}`;
+    const fullName = storeName || companyName || `${customerCode}-${worksiteSeq}`;
     histories.push({
       id: `${managerName}-${customerCode}-${worksiteSeq}-${visitDateTime}-${idx}`,
       managerName,
@@ -468,7 +508,7 @@ const parseRecoveryHistoryRows = (rows: Record<string, unknown>[], sourceLabel: 
     managerNames,
     minVisitDate: dates[0],
     maxVisitDate: dates[dates.length - 1],
-    message: `${sourceLabel} · MOVE 회수이력 ${histories.length.toLocaleString()}건 / 매니저 ${managerNames.length.toLocaleString()}명 / 제외 ${skipped.toLocaleString()}건`,
+    message: `${sourceLabel} · 회수이력 ${histories.length.toLocaleString()}건 / 매니저 ${managerNames.length.toLocaleString()}명 / 제외 ${skipped.toLocaleString()}건`,
   };
 };
 
@@ -596,6 +636,11 @@ export default function App() {
   const [vehicleId, setVehicleId] = useState("2.5t");
   const [pickupCounts, setPickupCounts] = useState<Record<string, Record<string, number>>>({});
   const [manualSearch, setManualSearch] = useState("");
+  const [completedStopIds, setCompletedStopIds] = useState<Set<string>>(new Set());
+  const [branchName, setBranchName] = useState("[센터] 김포");
+  const [branchLat, setBranchLat] = useState("37.6525616");
+  const [branchLng, setBranchLng] = useState("126.6519769");
+  const [operationNote, setOperationNote] = useState<string | null>(null);
 
   const managerNames = useMemo(() => {
     const names = Array.from(new Set<string>(visitHistory.map((h) => h.managerName))).sort((a, b) => a.localeCompare(b, "ko-KR"));
@@ -634,6 +679,11 @@ export default function App() {
   const remainingCapacity = Math.max(0, selectedVehicle.capacity - pickupEquivalent);
   const capacityRate = selectedVehicle.capacity > 0 ? Math.round((pickupEquivalent / selectedVehicle.capacity) * 100) : 0;
 
+  const getSitePickupEquivalent = (customerId: string) => {
+    const siteCounts = pickupCounts[customerId] ?? {};
+    return PALLET_TYPES.reduce<number>((sum, type) => sum + (siteCounts[type.code] ?? 0) * type.equivalent, 0);
+  };
+
   const fixedRecommendations = smartRecommendations.filter((rec) => rec.isFixed);
   const candidateRecommendations = smartRecommendations.filter((rec) => !rec.isFixed);
 
@@ -665,9 +715,30 @@ export default function App() {
 
   const itinerary: RouteStop[] = useMemo(() => {
     let offset = 0;
+    const routeStartMinute = clockToMinutes(startTime);
+
     return targetStops.map((customer, idx) => {
       const segment = idx === 0 ? undefined : routeSegments[idx - 1];
       if (segment) offset += segment.minutes;
+
+      let waitMinutes = 0;
+      let timeWindowStatus: RouteStop["timeWindowStatus"] | undefined;
+      const slotStart = customer.timeLocked ? parseTimeSlotStart(customer.expectedTimeSlot) : null;
+      const slotEnd = customer.timeLocked ? parseTimeSlotEnd(customer.expectedTimeSlot) : null;
+
+      if (slotStart !== null) {
+        const desiredOffset = slotStart - routeStartMinute;
+        if (offset < desiredOffset) {
+          waitMinutes = desiredOffset - offset;
+          offset = desiredOffset;
+          timeWindowStatus = "early_wait";
+        } else if (slotEnd !== null && routeStartMinute + offset > slotEnd) {
+          timeWindowStatus = "late";
+        } else {
+          timeWindowStatus = "on_time";
+        }
+      }
+
       const arrivalTime = minutesToClock(startTime, offset);
       offset += customer.serviceTime;
       const departureTime = minutesToClock(startTime, offset);
@@ -677,6 +748,9 @@ export default function App() {
         departureTime,
         travelTimeFromPrev: segment?.minutes ?? 0,
         distanceFromPrev: segment?.distanceKm ?? 0,
+        waitMinutes,
+        expectedTimeSlot: customer.expectedTimeSlot,
+        timeWindowStatus,
       };
     });
   }, [targetStops, routeSegments, startTime]);
@@ -691,6 +765,9 @@ export default function App() {
         throw new Error("방문주기일지에서 유효한 업체를 찾지 못했습니다. 업체코드, 순번, 업체명, 위도, 경도 컬럼을 확인하세요.");
       }
       setCustomers(parsed.customers);
+      setCompletedStopIds(new Set());
+      setPickupCounts({});
+      setOperationNote(null);
       setCycleInfo(parsed.message);
       if (parsed.maxDataDate) setInquiryDate(parsed.maxDataDate);
       setSmartRecommendations([]);
@@ -711,7 +788,7 @@ export default function App() {
       const rows = await readWorkbookRows(file);
       const parsed = parseRecoveryHistoryRows(rows, file.name);
       if (parsed.histories.length === 0) {
-        throw new Error("MOVE 회수이력에서 유효한 방문이력을 찾지 못했습니다. 회수매니저명, 출고처코드, 출고처순번, 완료일 컬럼을 확인하세요.");
+        throw new Error("회수이력에서 유효한 방문이력을 찾지 못했습니다. 회수매니저명, 출고처코드, 출고처순번, 완료일 컬럼을 확인하세요.");
       }
       setVisitHistory(parsed.histories);
       setHistoryInfo(parsed.message);
@@ -723,7 +800,7 @@ export default function App() {
       setUploadError(null);
     } catch (err: any) {
       console.error(err);
-      setUploadError(err.message || "MOVE 회수이력 업로드 실패");
+      setUploadError(err.message || "회수이력 업로드 실패");
     } finally {
       e.target.value = "";
     }
@@ -810,14 +887,14 @@ export default function App() {
     return [...orderedStops.slice(0, insertIndex), candidate, ...orderedStops.slice(insertIndex)];
   };
 
-  const runSmartRecommendation = async (capacityOverride?: number) => {
+  const runSmartRecommendation = async (capacityOverride?: number, selectedStopsOverride?: Customer[], completedIdsOverride?: Set<string>): Promise<VisitRecommendation[]> => {
     if (customers.length === 0) {
       setRecommendationError("방문주기일지를 먼저 업로드하세요.");
-      return;
+      return [];
     }
     if (!selectedManager) {
-      setRecommendationError("MOVE 회수이력 업로드 후 회수매니저를 선택하세요.");
-      return;
+      setRecommendationError("회수이력 업로드 후 회수매니저를 선택하세요.");
+      return [];
     }
 
     setIsRecommendationLoading(true);
@@ -825,12 +902,16 @@ export default function App() {
     try {
       const targetDate = new Date(`${inquiryDate}T12:00:00`);
       const currentLocation = await getBrowserLocation();
+      const effectiveCompletedIds = completedIdsOverride ?? completedStopIds;
+      const baseSelectedStops = selectedStopsOverride ?? targetStops;
+      const activeCustomers = customers.filter((customer) => !effectiveCompletedIds.has(customer.id) && !customer.isDepot);
+      const activeSelectedStops = baseSelectedStops.filter((customer) => !effectiveCompletedIds.has(customer.id) && !customer.isDepot);
       const results = await generateSmartRecommendations({
-        customers,
+        customers: activeCustomers,
         visitHistory,
         managerName: selectedManager,
         targetDate,
-        selectedStops: targetStops,
+        selectedStops: activeSelectedStops,
         currentLocation,
         remainingCapacitySheets: capacityOverride,
       });
@@ -847,56 +928,150 @@ export default function App() {
         };
       }));
       setActiveTab("recommend");
+      return results;
     } catch (err: any) {
       console.error(err);
       setRecommendationError(err.message || "추천 계산 중 오류가 발생했습니다.");
+      return [];
     } finally {
       setIsRecommendationLoading(false);
     }
   };
 
+  const isFixedHabitRecommendation = (rec: VisitRecommendation) => isFixedHabitType(rec.type) && Boolean(rec.expectedTimeSlot);
+
+  const recommendationSlotStart = (rec: VisitRecommendation) => parseTimeSlotStart(rec.expectedTimeSlot) ?? 9999;
+
+  const withRecommendationMeta = (customer: Customer, rec?: VisitRecommendation): Customer => {
+    if (!rec) return customer;
+    const timeLocked = rec.type.startsWith("HABIT") && Boolean(rec.expectedTimeSlot);
+    return {
+      ...customer,
+      recommendedType: rec.type,
+      recommendationReason: rec.reason,
+      expectedWeekday: rec.expectedWeekday,
+      expectedTimeSlot: rec.expectedTimeSlot,
+      timeLocked,
+    };
+  };
+
+  const pickNearestRec = (pool: VisitRecommendation[], last?: Customer) => {
+    if (pool.length === 0) return undefined;
+    if (!last) return [...pool].sort((a, b) => b.score - a.score)[0];
+    return [...pool].sort((a, b) => {
+      const ad = getStraightDistanceKm({ lat: last.lat, lng: last.lng }, { lat: a.customer.lat, lng: a.customer.lng });
+      const bd = getStraightDistanceKm({ lat: last.lat, lng: last.lng }, { lat: b.customer.lat, lng: b.customer.lng });
+      if (ad !== bd) return ad - bd;
+      return b.score - a.score;
+    })[0];
+  };
+
+  const buildTimeAwareRecommendationRoute = (recommendations: VisitRecommendation[]) => {
+    const unique = Array.from(new Map<string, VisitRecommendation>(recommendations.map((rec) => [rec.customer.id, rec])).values());
+
+    // 확정 반복은 후보가 아니라 시간제약 고정 방문지다.
+    // 자동 경로 설정 시 모든 확정 반복을 먼저 포함하고, 반복 후보는 기본 자동 경로에 넣지 않는다.
+    const fixedHabitRecs = unique
+      .filter(isFixedHabitRecommendation)
+      .sort((a, b) => recommendationSlotStart(a) - recommendationSlotStart(b) || b.score - a.score);
+    const fixedWithoutSlot = unique
+      .filter((rec) => isFixedHabitType(rec.type) && !rec.expectedTimeSlot)
+      .sort((a, b) => b.score - a.score);
+    const otherRecs = unique
+      .filter((rec) => !isFixedHabitType(rec.type) && !isHabitCandidateType(rec.type))
+      .sort((a, b) => b.score - a.score);
+
+    const route: Customer[] = [];
+    const used = new Set<string>();
+
+    const pushRec = (rec: VisitRecommendation) => {
+      if (used.has(rec.customer.id)) return;
+      used.add(rec.customer.id);
+      route.push(withRecommendationMeta(rec.customer, rec));
+    };
+
+    const appendNearestGroup = (group: VisitRecommendation[]) => {
+      let pool = [...group].filter((rec) => !used.has(rec.customer.id));
+      while (pool.length > 0) {
+        const picked = pickNearestRec(pool, route[route.length - 1]);
+        if (!picked) break;
+        pushRec(picked);
+        pool = pool.filter((rec) => rec.customer.id !== picked.customer.id);
+      }
+    };
+
+    if (fixedHabitRecs.length === 0 && fixedWithoutSlot.length === 0) {
+      let freeRoute: Customer[] = [];
+      for (const rec of otherRecs) freeRoute = insertCustomerAtBestPosition(freeRoute, withRecommendationMeta(rec.customer, rec));
+      return freeRoute;
+    }
+
+    // 시간창이 없는 확정 반복도 확정 반복이므로 일반 후보보다 먼저 포함한다.
+    for (const rec of fixedWithoutSlot) pushRec(rec);
+
+    const grouped = new Map<number, VisitRecommendation[]>();
+    for (const rec of fixedHabitRecs) {
+      const slot = recommendationSlotStart(rec);
+      if (!grouped.has(slot)) grouped.set(slot, []);
+      grouped.get(slot)!.push(rec);
+    }
+
+    const orderedSlots = [...grouped.keys()].sort((a, b) => a - b);
+    let currentMinute = clockToMinutes(startTime);
+
+    orderedSlots.forEach((slot, idx) => {
+      const group = grouped.get(slot) ?? [];
+
+      // 첫 반복 시간창 전에는 일반 후보를 넣지 않는다.
+      // 같은 시간창의 확정 반복 방문지는 모두 먼저 처리한다.
+      appendNearestGroup(group);
+      currentMinute = Math.max(currentMinute, slot) + group.length * 25;
+
+      const nextSlot = orderedSlots[idx + 1];
+      if (typeof nextSlot === "number" && Number.isFinite(nextSlot)) {
+        const availableGap = nextSlot - currentMinute;
+        const safeInsertCount = Math.max(0, Math.min(2, Math.floor((availableGap - 20) / 45)));
+        for (let i = 0; i < safeInsertCount; i += 1) {
+          const available = otherRecs.filter((rec) => !used.has(rec.customer.id));
+          const picked = pickNearestRec(available, route[route.length - 1]);
+          if (!picked) break;
+          pushRec(picked);
+          currentMinute += 45;
+        }
+      }
+    });
+
+    // 확정 반복을 모두 포함한 뒤에만 일반 미방문/미회수 후보를 뒤에 붙인다.
+    for (const rec of otherRecs) pushRec(rec);
+
+    return route;
+  };
+
   const setRouteByRecommendations = () => {
     if (smartRecommendations.length === 0) return;
 
-    const unique: VisitRecommendation[] = Array.from(new Map<string, VisitRecommendation>(smartRecommendations.map((rec) => [rec.customer.id, rec])).values());
-    const fixed = unique
-      .filter((rec) => rec.isFixed)
-      .sort((a, b) => String(a.expectedTimeSlot ?? "").localeCompare(String(b.expectedTimeSlot ?? "")) || b.score - a.score);
-    const candidates = unique.filter((rec) => !rec.isFixed).sort((a, b) => b.score - a.score);
-
-    let orderedStops: Customer[] = fixed.map((rec) => ({
-      ...rec.customer,
-      recommendedType: rec.type,
-      recommendationReason: rec.reason,
-    }));
-
-    if (orderedStops.length === 0 && candidates[0]) {
-      orderedStops = [{ ...candidates[0].customer, recommendedType: candidates[0].type, recommendationReason: candidates[0].reason }];
-      candidates.shift();
-    }
-
-    for (const rec of candidates) {
-      orderedStops = insertCustomerAtBestPosition(orderedStops, {
-        ...rec.customer,
-        recommendedType: rec.type,
-        recommendationReason: rec.reason,
-      });
-    }
-
+    const orderedStops = buildTimeAwareRecommendationRoute(smartRecommendations);
     const orderMap = new Map(orderedStops.map((customer, index) => [customer.id, index + 1]));
-    const recMap = new Map(unique.map((rec) => [rec.customer.id, rec]));
+    const recMap = new Map(smartRecommendations.map((rec) => [rec.customer.id, rec]));
 
     setCustomers((prev) => prev.map((customer) => {
       const order = orderMap.get(customer.id);
-      if (!order) return { ...customer, isTarget: false, visitOrder: undefined };
+      if (!order) {
+        return {
+          ...customer,
+          isTarget: false,
+          visitOrder: undefined,
+          timeLocked: undefined,
+          expectedTimeSlot: undefined,
+          expectedWeekday: undefined,
+        };
+      }
       const rec = recMap.get(customer.id);
       return {
-        ...customer,
+        ...withRecommendationMeta(customer, rec),
         isTarget: true,
         visitOrder: order,
         isRecommended: true,
-        recommendedType: rec?.type ?? customer.recommendedType,
-        recommendationReason: rec?.reason ?? customer.recommendationReason,
       };
     }));
 
@@ -904,11 +1079,7 @@ export default function App() {
   };
 
   const addRecommendation = (recommendation: VisitRecommendation) => {
-    addCustomerToRoute({
-      ...recommendation.customer,
-      recommendedType: recommendation.type,
-      recommendationReason: recommendation.reason,
-    });
+    addCustomerToRoute(withRecommendationMeta(recommendation.customer, recommendation));
   };
 
   const addCustomerToRoute = (customer: Customer, manual = false) => {
@@ -927,6 +1098,9 @@ export default function App() {
             visitOrder: c.isTarget ? c.visitOrder : insertOrder,
             recommendedType: manual ? "MANUAL" : customer.recommendedType,
             recommendationReason: manual ? "사용자 수동 추가" : customer.recommendationReason,
+            expectedWeekday: manual ? undefined : customer.expectedWeekday,
+            expectedTimeSlot: manual ? undefined : customer.expectedTimeSlot,
+            timeLocked: manual ? false : customer.timeLocked,
           };
         }
         if (!c.isTarget || c.id === customer.id) return c;
@@ -961,6 +1135,122 @@ export default function App() {
     }));
   };
 
+  const createBranchCustomer = (): Customer | null => {
+    const lat = Number(branchLat);
+    const lng = Number(branchLng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || !isValidKoreaWgs84(lng, lat)) return null;
+    return {
+      id: "__DEPOT_RETURN__",
+      managerName: selectedManager || "지점",
+      customerCode: "P0304",
+      worksiteSeq: "1",
+      companyName: branchName || "[센터] 김포",
+      storeName: branchName || "[센터] 김포",
+      fullName: branchName || "[센터] 김포",
+      recentShipmentDate: "",
+      recentInboundDate: "",
+      recentRecoveryDate: null,
+      shipmentVolume: 0,
+      recoveryVolume: 0,
+      totalRecoveryVolume: 0,
+      recoveryStock: 0,
+      expectedRecoveryVolume: 0,
+      visitCount: 0,
+      lastVisitDateTime: "",
+      address: "경기 김포시 양촌읍 김포한강4로278번길 7",
+      lat,
+      lng,
+      coordinateSource: "db",
+      assignmentSource: "cycle_diary",
+      isTarget: true,
+      isRecommended: true,
+      serviceTime: 20,
+      recommendedType: "DEPOT_RETURN",
+      recommendationReason: "적재량 도달로 지점 복귀 후 하차",
+      isDepot: true,
+    };
+  };
+
+  const insertBranchReturnFirst = () => {
+    const depot = createBranchCustomer();
+    if (!depot) {
+      setOperationNote("센터 복귀가 필요합니다.");
+      return;
+    }
+    setCustomers((prev) => {
+      const withoutOldDepot = prev.filter((customer) => customer.id !== depot.id);
+      return [
+        ...withoutOldDepot.map((customer) => customer.isTarget ? { ...customer, visitOrder: (customer.visitOrder ?? 9999) + 1 } : customer),
+        { ...depot, visitOrder: 1 },
+      ];
+    });
+    setOperationNote("적재량이 찼습니다. 다음 목적지는 센터 복귀입니다. 지점에서 하차 완료 후 재추천하세요.");
+    setActiveTab("route");
+  };
+
+  const completeDepotUnload = async () => {
+    setPickupCounts({});
+    setCustomers((prev) => {
+      const remaining = prev
+        .filter((customer) => customer.id !== "__DEPOT_RETURN__")
+        .sort((a, b) => (a.visitOrder ?? 9999) - (b.visitOrder ?? 9999));
+      const orderMap = new Map(remaining.filter((customer) => customer.isTarget).map((customer, index) => [customer.id, index + 1]));
+      return remaining.map((customer) => orderMap.has(customer.id) ? { ...customer, visitOrder: orderMap.get(customer.id) } : customer);
+    });
+    setOperationNote("지점 하차 완료");
+    await runSmartRecommendation(selectedVehicle.capacity, targetStops.filter((customer) => customer.id !== "__DEPOT_RETURN__"), completedStopIds);
+  };
+
+  const addBestFittingNextStop = async (capacityAfterPickup: number, remainingStops: Customer[], completedIds: Set<string>) => {
+    const results = await runSmartRecommendation(capacityAfterPickup, remainingStops, completedIds);
+    const picked = results
+      .filter((rec) => !rec.isFixed && rec.type !== "HABIT_CANDIDATE" && !remainingStops.some((stop) => stop.id === rec.customer.id))
+      .filter((rec) => (rec.expectedRecoveryVolume ?? rec.customer.expectedRecoveryVolume ?? 0) <= Math.max(0, capacityAfterPickup) + 1)
+      .sort((a, b) => b.score - a.score)[0];
+
+    if (!picked) {
+      setOperationNote(`잔여 적재량 ${Math.max(0, capacityAfterPickup).toFixed(0)}장에 맞는 다음 후보가 없습니다. 지점 복귀를 검토하세요.`);
+      if (capacityAfterPickup <= 5) insertBranchReturnFirst();
+      return;
+    }
+
+    addCustomerToRoute(withRecommendationMeta(picked.customer, picked));
+    setOperationNote(`수거 완료 처리했습니다. 잔여 적재량 ${Math.max(0, capacityAfterPickup).toFixed(0)}장 기준으로 ${picked.customer.fullName}을 다음 후보로 추가했습니다.`);
+  };
+
+  const completePickupStop = async (customer: Customer) => {
+    if (customer.isDepot || customer.id === "__DEPOT_RETURN__") {
+      await completeDepotUnload();
+      return;
+    }
+
+    const actual = getSitePickupEquivalent(customer.id);
+    const completedIds = new Set(completedStopIds);
+    completedIds.add(customer.id);
+    setCompletedStopIds(completedIds);
+    setSmartRecommendations((prev) => prev.filter((rec) => rec.customer.id !== customer.id));
+
+    const remainingStops = targetStops.filter((stop) => stop.id !== customer.id);
+    setCustomers((prev) => {
+      const orderMap = new Map(remainingStops.map((stop, index) => [stop.id, index + 1]));
+      return prev.map((item) => {
+        if (item.id === customer.id) {
+          return { ...item, isTarget: false, isRecommended: false, visitOrder: undefined, completedAt: new Date().toISOString(), recommendationReason: `수거완료 ${actual.toFixed(0)}장` };
+        }
+        if (orderMap.has(item.id)) return { ...item, visitOrder: orderMap.get(item.id) };
+        return item;
+      });
+    });
+
+    const capacityAfterPickup = Math.max(0, selectedVehicle.capacity - pickupEquivalent);
+    if (capacityAfterPickup <= 5) {
+      insertBranchReturnFirst();
+      return;
+    }
+
+    await addBestFittingNextStop(capacityAfterPickup, remainingStops, completedIds);
+  };
+
   const copySummary = () => {
     const lines = [
       `[${selectedManager}] ${inquiryDate} 회수 방문 일정`,
@@ -976,7 +1266,7 @@ export default function App() {
         <div className="mx-auto flex max-w-[560px] items-center justify-between gap-3">
           <div>
             <h1 className="text-lg font-black tracking-tight">회수경로 최적화</h1>
-            <p className="text-xs text-emerald-100">방문주기일지 · MOVE 방문이력 · Tmap 동선 · 적재량</p>
+            <p className="text-xs text-emerald-100">방문주기일지 · 방문이력 · Tmap 동선 · 적재량</p>
           </div>
           <div className="rounded-2xl bg-white/15 px-3 py-2 text-right text-[11px] font-bold">
             {selectedManager || "매니저 선택"}<br />{targetStops.length}곳 선택
@@ -995,7 +1285,7 @@ export default function App() {
 
           <label className="block cursor-pointer rounded-3xl border-2 border-dashed border-violet-200 bg-violet-50 p-4 text-center hover:border-violet-500">
             <Upload className="mx-auto mb-2 h-7 w-7 text-violet-700" />
-            <div className="text-sm font-black text-violet-900">2번 MOVE 회수이력 업로드</div>
+            <div className="text-sm font-black text-violet-900">2번 회수이력 업로드</div>
             <div className="mt-1 text-[11px] text-violet-700">회수매니저명, 출고처코드, 출고처순번, 완료일, 완료수량</div>
             <input type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={handleRecoveryHistoryUpload} />
           </label>
@@ -1018,7 +1308,7 @@ export default function App() {
           <h2 className="mb-2 mt-4 flex items-center gap-1 text-sm font-black"><User className="h-4 w-4 text-emerald-700" /> 회수매니저</h2>
           <div className="relative">
             <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-            <input value={managerSearchTerm} onChange={(e) => setManagerSearchTerm(e.target.value)} placeholder="MOVE 이력의 회수매니저명 검색" className="w-full rounded-2xl border border-slate-200 py-2 pl-9 pr-3 text-sm" />
+            <input value={managerSearchTerm} onChange={(e) => setManagerSearchTerm(e.target.value)} placeholder=" 회수매니저명 검색" className="w-full rounded-2xl border border-slate-200 py-2 pl-9 pr-3 text-sm" />
           </div>
           <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
             {visibleManagers.map((name) => (
@@ -1080,7 +1370,7 @@ export default function App() {
 
             {smartRecommendations.length === 0 ? (
               <div className="rounded-[2rem] bg-white p-5 text-center text-sm text-slate-500 shadow-sm ring-1 ring-slate-200">
-                방문주기일지와 MOVE 회수이력을 업로드한 뒤 스마트 추천을 실행하세요.
+                방문주기일지와 회수이력을 업로드한 뒤 스마트 추천을 실행하세요.
               </div>
             ) : (
               smartRecommendations.map((rec) => {
@@ -1134,6 +1424,17 @@ export default function App() {
                       </div>
                       <div className="truncate text-sm font-black text-slate-900">{stop.customer.fullName}</div>
                       <div className="text-[11px] text-slate-400">이전지점에서 {stop.travelTimeFromPrev}분 / {stop.distanceFromPrev}km · 예상 {stop.customer.expectedRecoveryVolume}장</div>
+                      {stop.customer.timeLocked && stop.expectedTimeSlot && (
+                        <div className="mt-1 text-[11px] font-black text-violet-700">
+                          시간고정 {stop.expectedTimeSlot}
+                          {stop.waitMinutes && stop.waitMinutes > 0 ? ` · 대기 ${stop.waitMinutes}분` : ""}
+                        </div>
+                      )}
+                      {stop.timeWindowStatus === "late" && (
+                        <div className="mt-1 text-[11px] font-bold text-red-600">
+                          주의: 반복 방문 시간대를 초과했습니다. 순서를 조정해야 합니다.
+                        </div>
+                      )}
                       {stop.customer.recommendationReason && <div className="mt-1 text-[11px] text-slate-500">{stop.customer.recommendationReason}</div>}
                     </div>
                     <button onClick={() => removeTarget(stop.customer.id)} className="rounded-xl bg-red-50 p-2 text-red-600"><Trash2 className="h-4 w-4" /></button>
@@ -1159,13 +1460,27 @@ export default function App() {
                   적재 {pickupEquivalent.toFixed(1)} / {selectedVehicle.capacity}장
                 </div>
               </div>
-              {capacityRate > 100 && <div className="mt-2 rounded-2xl bg-red-50 p-3 text-xs text-red-700">적재량 초과입니다. 다음 수거지는 예상 회수량이 작은 곳 위주로 재추천하세요.</div>}
-              <div className="mt-2 rounded-2xl bg-amber-50 p-3 text-xs leading-relaxed text-amber-800">
-                수거 수량 입력은 적재율과 잔여 적재량 기준 재추천에 반영됩니다. 현재 선택된 경로는 입력 즉시 자동 변경되지 않으며, 재추천 후 추천 경로 설정을 다시 눌러야 Tmap 구간이 재계산됩니다.
+              {capacityRate > 100 && <div className="mt-2 rounded-2xl bg-red-50 p-3 text-xs text-red-700">적재량 초과입니다. 다음 목적지는 지점 복귀로 잡아야 합니다.</div>}
+              {operationNote && <div className="mt-2 rounded-2xl bg-cyan-50 p-3 text-xs font-bold text-cyan-800">{operationNote}</div>}
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                <label className="text-[11px] font-black text-slate-500">지점명
+                  <input value={branchName} onChange={(e) => setBranchName(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 px-2 py-2 text-xs" />
+                </label>
+                <label className="text-[11px] font-black text-slate-500">지점 위도
+                  <input value={branchLat} onChange={(e) => setBranchLat(e.target.value)} placeholder="37.x" className="mt-1 w-full rounded-xl border border-slate-200 px-2 py-2 text-xs" />
+                </label>
+                <label className="text-[11px] font-black text-slate-500">지점 경도
+                  <input value={branchLng} onChange={(e) => setBranchLng(e.target.value)} placeholder="126.x" className="mt-1 w-full rounded-xl border border-slate-200 px-2 py-2 text-xs" />
+                </label>
               </div>
-              <button onClick={() => runSmartRecommendation(remainingCapacity)} className="mt-2 w-full rounded-2xl bg-amber-100 px-3 py-2 text-xs font-black text-amber-700">
-                잔여 적재량 {remainingCapacity.toFixed(0)}장 기준 재추천
-              </button>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <button onClick={() => runSmartRecommendation(remainingCapacity, targetStops, completedStopIds)} className="rounded-2xl bg-amber-100 px-3 py-2 text-xs font-black text-amber-700">
+                  잔여 {remainingCapacity.toFixed(0)}장 기준 후보 재계산
+                </button>
+                <button onClick={insertBranchReturnFirst} className="rounded-2xl bg-cyan-100 px-3 py-2 text-xs font-black text-cyan-700">
+                  지점 복귀 추가
+                </button>
+              </div>
             </section>
 
             {targetStops.map((customer, idx) => (
@@ -1178,13 +1493,26 @@ export default function App() {
                   </div>
                   <span className={`rounded-full px-2 py-1 text-[10px] font-black ${badgeClass(customer.recommendedType)}`}>{routeLabel(customer.recommendedType)}</span>
                 </div>
-                <div className="grid grid-cols-4 gap-2">
-                  {PALLET_TYPES.map((type) => (
-                    <label key={type.code} className="text-[11px] font-black text-slate-500">{type.label}
-                      <input type="number" min="0" value={pickupCounts[customer.id]?.[type.code] ?? ""} onChange={(e) => updatePickupCount(customer.id, type.code, Number(e.target.value))} className="mt-1 w-full rounded-xl border border-slate-200 px-2 py-2 text-sm" />
-                    </label>
-                  ))}
-                </div>
+                {customer.isDepot || customer.id === "__DEPOT_RETURN__" ? (
+                  <div className="rounded-2xl bg-cyan-50 p-3 text-xs text-cyan-800">
+                    <div className="font-black">지점 복귀 / 하차</div>
+                    <p className="mt-1">현재 적재 {pickupEquivalent.toFixed(1)}장을 지점에서 하차한 뒤 다시 출발합니다.</p>
+                    <button onClick={completeDepotUnload} className="mt-2 w-full rounded-2xl bg-cyan-700 px-3 py-2 text-xs font-black text-white">지점 하차 완료 / 적재량 초기화</button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-4 gap-2">
+                      {PALLET_TYPES.map((type) => (
+                        <label key={type.code} className="text-[11px] font-black text-slate-500">{type.label}
+                          <input type="number" min="0" value={pickupCounts[customer.id]?.[type.code] ?? ""} onChange={(e) => updatePickupCount(customer.id, type.code, Number(e.target.value))} className="mt-1 w-full rounded-xl border border-slate-200 px-2 py-2 text-sm" />
+                        </label>
+                      ))}
+                    </div>
+                    <button onClick={() => completePickupStop(customer)} className="mt-3 w-full rounded-2xl bg-emerald-700 px-3 py-2 text-xs font-black text-white">
+                      수거완료 / 잔여 적재량 기준 다음 목적지 추천
+                    </button>
+                  </>
+                )}
               </section>
             ))}
           </section>
@@ -1202,6 +1530,7 @@ export default function App() {
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="mb-1 flex flex-wrap gap-1">
+                      {customer.newCustomerFlag && <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-black text-emerald-700">신규</span>}
                       {customer.nonVisitFlag && <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-black text-rose-700">장기</span>}
                       {customer.nonVisitAdviceFlag && <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-black text-amber-700">미방</span>}
                       {customer.delayFlag && <span className="rounded-full bg-orange-100 px-2 py-0.5 text-[10px] font-black text-orange-700">지연</span>}

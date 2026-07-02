@@ -1,11 +1,9 @@
 /**
  * 회수 방문 추천 엔진.
  *
- * 핵심 원칙
- * 1. 확정 방문: 같은 요일/같은 시간대/1·2·3주 주기 패턴이 매우 뚜렷하고 최근 90일 이내 실제 방문이 있는 업체만 고정 추천한다.
- * 2. 후보 방문: 담당자에게 할당된 방문주기/재고 데이터에서 회수재고가 있고 장기 미방문·미방문·지연 상태인 업체를 후보로 둔다.
- * 3. 동선 삽입: 확정 방문지를 anchor로 보고 후보지를 Tmap 이동시간/거리 기준으로 사이사이에 삽입한다.
- * 4. 적재 고려: 남은 차량 적재 여력이 작으면 예상 회수량이 큰 후보는 감점하거나 제외한다.
+ * 데이터 역할
+ * - 방문주기일지: 전체 수요처/회수재고/최근회수/장기·미방·지연 상태의 기준 마스터
+ * - MOVE 회수이력: 선택 매니저가 실제 반복 방문했는지 확률 계산용
  */
 import type { Customer, LatLng, RouteResult, VisitHistory, VisitRecommendation } from "./types";
 import { getHaversineDistance } from "./geocoder";
@@ -16,6 +14,7 @@ const HABIT_LOOKBACK_DAYS = 183;
 const STALE_FIXED_VISIT_DAYS = 90;
 const MIN_FIXED_PROBABILITY = 0.78;
 const MIN_CANDIDATE_PROBABILITY = 0.55;
+const weekdayKo = ["일", "월", "화", "수", "목", "금", "토"];
 
 export const siteKey = (x: { customerCode: string; worksiteSeq: string }) => `${x.customerCode}-${x.worksiteSeq}`;
 
@@ -80,7 +79,7 @@ const inferCycleWeeks = (visitDates: Date[]) => {
   const med = median(intervals);
   if (!med) return { cycleWeeks: null as number | null, consistency: 0 };
 
-  const cycleWeeks = [1, 2, 3].reduce((best, current) =>
+  const cycleWeeks = [1, 2, 3, 4].reduce((best, current) =>
     Math.abs(current - med) < Math.abs(best - med) ? current : best,
   1);
 
@@ -97,10 +96,75 @@ const countExpectedCycleSlots = (first: Date, last: Date, cycleWeeks: number) =>
 };
 
 const getDaysSinceRecovery = (customer: Customer, targetDate: Date): number => {
+  // 방문주기일지의 미방문일수는 SQL 실행일(GETDATE) 기준으로 계산되어
+  // 스테이지 데이터가 과거 시점이면 과대 산정될 수 있다.
+  // 따라서 앱에서는 최근회수일/최근입고일을 targetDate 기준으로 다시 계산한다.
+  const d = toDate(customer.recentRecoveryDate || customer.lastVisitDateTime || customer.recentInboundDate);
+  if (d) return Math.max(0, daysBetween(d, targetDate));
   if (Number.isFinite(customer.daysSinceRecovery)) return Math.max(0, Number(customer.daysSinceRecovery));
-  const d = toDate(customer.recentRecoveryDate || customer.lastVisitDateTime);
-  if (!d) return 9999;
-  return Math.max(0, daysBetween(d, targetDate));
+  return 9999;
+};
+
+const isFlagged = (value: unknown, keywords: string[]) => {
+  const text = String(value ?? "").trim();
+  return keywords.some((keyword) => text.includes(keyword));
+};
+
+const isNewDiaryCustomer = (customer: Customer, targetDate: Date): boolean => {
+  const flag = String(customer.newCustomerFlag ?? "").trim();
+  if (flag.includes("신규")) return true;
+  const inbound = toDate(customer.recentInboundDate);
+  if (!inbound) return false;
+  const daysFromInbound = daysBetween(inbound, targetDate);
+  const hasRecovery = Boolean(customer.recentRecoveryDate);
+  return !hasRecovery && daysFromInbound >= 0 && daysFromInbound <= 31;
+};
+
+const getDiaryStatus = (customer: Customer, targetDate: Date) => {
+  const expected = getExpectedRecoveryVolume(customer);
+  const days = getDaysSinceRecovery(customer, targetDate);
+  const demandType = String(customer.demandType ?? "").padStart(2, "0");
+  const isDemandSite = demandType === "01" || demandType === "1" || demandType === "";
+
+  // 방문주기일지에 이미 표시된 업무 딱지를 최우선으로 존중한다.
+  // 단, 스테이지/과거 데이터는 SQL의 GETDATE 기준 미방문일수가 왜곡될 수 있으므로
+  // 일수 자체는 targetDate 기준으로 재계산한다.
+  const isNew = isDemandSite && isNewDiaryCustomer(customer, targetDate);
+  const isLongUnvisited = isDemandSite && isFlagged(customer.nonVisitFlag, ["장기"]);
+  const isAdviceUnvisited = isDemandSite && isFlagged(customer.nonVisitAdviceFlag, ["미방"]);
+  const isDelayed = isDemandSite && isFlagged(customer.delayFlag, ["지연"]);
+
+  if (isNew) {
+    return { label: "신규", priority: 3, type: "NEW_CUSTOMER" as const, days, expected };
+  }
+
+  if (isLongUnvisited) {
+    return { label: "장기 미방문", priority: 0, type: "ROUTE_OVERDUE" as const, days, expected };
+  }
+
+  if (isAdviceUnvisited) {
+    return { label: "미방문 추천", priority: 1, type: "ROUTE_SMALL" as const, days, expected };
+  }
+
+  if (isDelayed) {
+    return { label: "지연 수요처", priority: 2, type: "DELAY" as const, days, expected };
+  }
+
+  if (expected <= 0 || !isDemandSite) {
+    return { label: "", priority: 5, type: "ROUTE_SMALL" as const, days, expected };
+  }
+
+  if (days > 90) {
+    return { label: "장기 미방문", priority: 0, type: "ROUTE_OVERDUE" as const, days, expected };
+  }
+  if (days > 60) {
+    return { label: "미방문 추천", priority: 1, type: "ROUTE_SMALL" as const, days, expected };
+  }
+  if (days > 30) {
+    return { label: "지연 수요처", priority: 2, type: "DELAY" as const, days, expected };
+  }
+
+  return { label: "", priority: 5, type: "ROUTE_SMALL" as const, days, expected };
 };
 
 const getExpectedRecoveryVolume = (customer: Customer) => {
@@ -120,14 +184,14 @@ interface HabitPattern {
 }
 
 const buildHabitPatterns = (
-  managerCustomers: Customer[],
+  allDiaryCustomers: Customer[],
   visitHistory: VisitHistory[],
   managerName: string,
   targetDate: Date,
 ): HabitPattern[] => {
   const targetWeekday = weekday(targetDate);
   const since = new Date(targetDate.getTime() - HABIT_LOOKBACK_DAYS * DAY_MS);
-  const customerMap = new Map(managerCustomers.map((customer) => [siteKey(customer), customer]));
+  const customerMap = new Map(allDiaryCustomers.map((customer) => [siteKey(customer), customer]));
   const bySite = new Map<string, VisitHistory[]>();
 
   for (const visit of visitHistory) {
@@ -163,7 +227,7 @@ const buildHabitPatterns = (
     const lastVisit = visitDates[visitDates.length - 1];
     const staleDays = daysBetween(lastVisit, targetDate);
 
-    // 사용자가 지적한 핵심 조건: 최근 3개월 동안 방문이 없으면 확정 방문으로 박지 않는다.
+    // 최근 3개월 동안 한 번도 방문하지 않은 패턴은 확정 방문으로 박지 않는다.
     if (staleDays > STALE_FIXED_VISIT_DAYS) continue;
 
     const elapsedWeeks = weeksBetween(lastVisit, targetDate);
@@ -201,7 +265,7 @@ const buildHabitPatterns = (
 
     if (probability < MIN_CANDIDATE_PROBABILITY) continue;
 
-    const cycleLabel = cycleWeeks === 1 ? "매주" : cycleWeeks === 2 ? "2주 1회" : "3주 1회";
+    const cycleLabel = cycleWeeks === 1 ? "매주" : cycleWeeks === 2 ? "2주 1회" : cycleWeeks === 3 ? "3주 1회" : "월 1회";
     const isFixed = probability >= MIN_FIXED_PROBABILITY && timeConfidence >= 0.6 && consistency >= 0.65;
 
     patterns.push({
@@ -211,7 +275,7 @@ const buildHabitPatterns = (
       probability,
       score: probability * 100 + (isFixed ? 10 : 0),
       isFixed,
-      reason: `${cycleLabel} ${topSlot} 반복 방문 패턴 / 확률 ${Math.round(probability * 100)}% / 최근 ${staleDays}일 전 방문`,
+      reason: `${cycleLabel} ${weekdayKo[targetWeekday]}요일 ${topSlot} 반복 방문 패턴 / 확률 ${Math.round(probability * 100)}% / 최근 ${staleDays}일 전 방문`,
     });
   }
 
@@ -258,17 +322,18 @@ export const generateSmartRecommendations = async ({
   maxFixedHabitCount = 8,
   maxCandidateCount = 12,
 }: GenerateArgs): Promise<VisitRecommendation[]> => {
-  const managerCustomers = customers.filter((customer) => customer.managerName === managerName);
+  const validCustomers = customers.filter((customer) => Number.isFinite(customer.lat) && Number.isFinite(customer.lng));
+  void maxFixedHabitCount; // 확정 반복은 모두 포함한다. 기존 호출부 호환용 파라미터.
   const selectedKeys = new Set(selectedStops.map(siteKey));
 
-  const habitPatterns = buildHabitPatterns(managerCustomers, visitHistory, managerName, targetDate);
+  const habitPatterns = buildHabitPatterns(validCustomers, visitHistory, managerName, targetDate);
 
+  // 확정 반복은 운영상 시간제약 고정 방문지이므로 건수 제한 없이 모두 포함한다.
   const fixedHabitRecommendations: VisitRecommendation[] = habitPatterns
     .filter((pattern) => pattern.isFixed)
-    .slice(0, maxFixedHabitCount)
     .map<VisitRecommendation>((pattern) => ({
       customer: pattern.customer,
-      type: pattern.cycleWeeks === 1 ? "HABIT_WEEKLY" : pattern.cycleWeeks === 2 ? "HABIT_BIWEEKLY" : "HABIT_THREE_WEEKLY",
+      type: pattern.cycleWeeks === 1 ? "HABIT_WEEKLY" : pattern.cycleWeeks === 2 ? "HABIT_BIWEEKLY" : pattern.cycleWeeks === 3 ? "HABIT_THREE_WEEKLY" : "HABIT_MONTHLY",
       score: pattern.score,
       probability: pattern.probability,
       reason: pattern.reason,
@@ -278,10 +343,7 @@ export const generateSmartRecommendations = async ({
       daysSinceRecovery: getDaysSinceRecovery(pattern.customer, targetDate),
       isFixed: true,
       expectedRecoveryVolume: getExpectedRecoveryVolume(pattern.customer),
-    }))
-    .filter((rec) => !selectedKeys.has(siteKey(rec.customer)));
-
-  const fixedKeys = new Set(fixedHabitRecommendations.map((rec) => siteKey(rec.customer)));
+    }));
 
   const habitCandidateRecommendations: VisitRecommendation[] = habitPatterns
     .filter((pattern) => !pattern.isFixed)
@@ -291,105 +353,79 @@ export const generateSmartRecommendations = async ({
       type: "HABIT_CANDIDATE",
       score: pattern.score,
       probability: pattern.probability,
-      reason: `확정 기준 미달 후보 / ${pattern.reason}`,
+      reason: `확정 전 반복 후보: ${pattern.reason}`,
       expectedWeekday: weekday(targetDate),
       expectedTimeSlot: pattern.expectedTimeSlot,
       cycleWeeks: pattern.cycleWeeks,
       daysSinceRecovery: getDaysSinceRecovery(pattern.customer, targetDate),
       isFixed: false,
       expectedRecoveryVolume: getExpectedRecoveryVolume(pattern.customer),
-    }))
-    .filter((rec) => !selectedKeys.has(siteKey(rec.customer)) && !fixedKeys.has(siteKey(rec.customer)));
+    }));
 
-  const plannedStops = [...selectedStops, ...fixedHabitRecommendations.map((rec) => rec.customer)];
-  const plannedKeys = new Set([...selectedKeys, ...fixedKeys]);
-  const prefilterLimit = Number(import.meta.env.VITE_TMAP_PREFILTER_LIMIT ?? 25);
+  const fixedKeys = new Set(fixedHabitRecommendations.map((r) => siteKey(r.customer)));
+  const plannedStops = [...selectedStops, ...fixedHabitRecommendations.map((r) => r.customer)];
+  const prefilterLimit = Number(import.meta.env.VITE_TMAP_PREFILTER_LIMIT ?? 24);
 
-  const routeCandidates = managerCustomers
+  const routeCandidates = validCustomers
     .filter((customer) => {
       const key = siteKey(customer);
-      if (plannedKeys.has(key)) return false;
-
-      const expected = getExpectedRecoveryVolume(customer);
-      const days = getDaysSinceRecovery(customer, targetDate);
-      const hasStock = expected > 0;
-      const flagged = Boolean(customer.nonVisitFlag || customer.nonVisitAdviceFlag || customer.delayFlag);
-
-      if (!hasStock && !flagged) return false;
-      if (days < 30 && !flagged) return false;
-
-      return true;
+      if (selectedKeys.has(key) || fixedKeys.has(key)) return false;
+      const status = getDiaryStatus(customer, targetDate);
+      if (status.expected <= 0 && !status.label) return false;
+      if (remainingCapacitySheets !== undefined && status.expected > Math.max(5, remainingCapacitySheets * 1.15)) return false;
+      return Boolean(status.label) || status.days >= 30;
     })
     .map((customer) => {
       const anchor = nearestAnchor(customer, plannedStops, currentLocation);
       const straight = anchor ? straightKm(pointOf(customer), anchor) : 9999;
+      const status = getDiaryStatus(customer, targetDate);
       return {
         customer,
         anchor,
         straight,
-        elapsed: getDaysSinceRecovery(customer, targetDate),
-        expected: getExpectedRecoveryVolume(customer),
+        elapsed: status.days,
+        expected: status.expected,
+        diaryStatus: status,
       };
     })
     .filter((item) => item.anchor)
-    .sort((a, b) => a.straight - b.straight)
+    .sort((a, b) => {
+      if (a.diaryStatus.priority !== b.diaryStatus.priority) return a.diaryStatus.priority - b.diaryStatus.priority;
+      return a.straight - b.straight;
+    })
     .slice(0, prefilterLimit);
 
   const routeRecommendations: VisitRecommendation[] = [];
 
   for (const item of routeCandidates) {
     const route = await getTrafficRouteOrFallback(item.anchor!, pointOf(item.customer));
-    const isLong = item.customer.nonVisitFlag === "장기" || item.elapsed >= 90;
-    const isDelay = item.customer.delayFlag === "지연";
-
-    const urgencyScore = isLong ? 1 : isDelay ? 0.75 : clamp(item.elapsed / 90);
-    const stockScore = clamp(item.expected / 120);
+    const overdueScore = clamp(item.elapsed / 120);
+    const volumeScore = clamp(item.expected / 120);
     const routeScore = clamp(1 - route.minutes / 60);
+    const flagScore = item.diaryStatus.priority === 0 ? 1 : item.diaryStatus.priority === 1 ? 0.82 : item.diaryStatus.priority === 2 ? 0.65 : 0.4;
+    const capacityScore = remainingCapacitySheets === undefined
+      ? 0.75
+      : clamp(1 - Math.max(0, item.expected - remainingCapacitySheets) / Math.max(1, remainingCapacitySheets));
 
-    let capacityScore = 1;
-    let capacityPenalty = 1;
-
-    if (typeof remainingCapacitySheets === "number" && Number.isFinite(remainingCapacitySheets)) {
-      if (remainingCapacitySheets <= 0) {
-        capacityScore = 0;
-        capacityPenalty = 0.1;
-      } else if (item.expected > remainingCapacitySheets * 1.1) {
-        capacityScore = clamp(remainingCapacitySheets / Math.max(item.expected, 1));
-        capacityPenalty = isLong ? 0.45 : 0.2;
-      } else {
-        capacityScore = 1;
-      }
-    }
-
-    const baseScore = urgencyScore * 35 + stockScore * 25 + routeScore * 30 + capacityScore * 10;
-    const score = Math.round(baseScore * capacityPenalty * 10) / 10;
-
-    if (score < 18) continue;
-
-    const type = isLong ? "ROUTE_OVERDUE" : isDelay ? "DELAY" : "ROUTE_SMALL";
-    const capacityText = typeof remainingCapacitySheets === "number"
-      ? ` / 잔여 적재 ${Math.max(0, Math.round(remainingCapacitySheets)).toLocaleString()}장 기준`
-      : "";
+    const score = flagScore * 28 + overdueScore * 24 + volumeScore * 20 + routeScore * 20 + capacityScore * 8;
+    const type = item.diaryStatus.type;
 
     routeRecommendations.push({
       customer: item.customer,
       type,
       score,
       probability: clamp(score / 100),
-      reason: `${type === "ROUTE_OVERDUE" ? "장기 미방문" : type === "DELAY" ? "지연 수요처" : "동선 후보"} / 최근 회수 후 ${item.elapsed}일 / 예상 ${item.expected.toLocaleString()}장 / 경유 ${route.minutes}분, ${route.distanceKm}km${capacityText}`,
+      reason: `${item.diaryStatus.label || "방문주기일지 후보"} / 회수재고 ${item.expected}장 / 조회 기준일 기준 최근 회수 후 ${item.elapsed}일 / 경유 약 ${route.minutes}분, ${route.distanceKm}km`,
       daysSinceRecovery: item.elapsed,
       addedMinutes: route.minutes,
       addedDistanceKm: route.distanceKm,
-      isFixed: false,
       expectedRecoveryVolume: item.expected,
     });
   }
 
-  routeRecommendations.sort((a, b) => b.score - a.score);
-
   return [
     ...fixedHabitRecommendations,
-    ...routeRecommendations.slice(0, maxCandidateCount),
+    ...routeRecommendations.sort((a, b) => b.score - a.score).slice(0, maxCandidateCount),
     ...habitCandidateRecommendations,
   ];
 };

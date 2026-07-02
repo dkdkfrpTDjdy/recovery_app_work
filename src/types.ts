@@ -3,11 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-export interface LatLng {
-  lat: number;
-  lng: number;
-}
-
 export interface PalletItemStock {
   itemCode: string;
   itemName: string;
@@ -26,10 +21,13 @@ export type RecommendationType =
   | "HABIT_WEEKLY"
   | "HABIT_BIWEEKLY"
   | "HABIT_THREE_WEEKLY"
+  | "HABIT_MONTHLY"
   | "HABIT_CANDIDATE"
   | "ROUTE_OVERDUE"
   | "ROUTE_SMALL"
   | "DELAY"
+  | "NEW_CUSTOMER"
+  | "DEPOT_RETURN"
   | "MANUAL"
   | "FALLBACK";
 
@@ -55,7 +53,7 @@ export interface Customer {
   oldAddress?: string;
   lat: number;
   lng: number;
-  coordinateSource?: "db" | "manual";
+  coordinateSource?: "db" | "geocoded" | "manual";
   areaName?: string;
   cycleName?: string;
   sectionName?: string;
@@ -66,6 +64,7 @@ export interface Customer {
   nonVisitFlag?: string;
   nonVisitAdviceFlag?: string;
   delayFlag?: string;
+  newCustomerFlag?: string;
   runFlag?: string;
   palletItems?: PalletItemStock[];
   assignmentSource?: AssignmentSource;
@@ -75,6 +74,11 @@ export interface Customer {
   visitOrder?: number;
   recommendedType?: RecommendationType;
   recommendationReason?: string;
+  expectedWeekday?: number;
+  expectedTimeSlot?: string;
+  timeLocked?: boolean;
+  isDepot?: boolean;
+  completedAt?: string;
 }
 
 export interface VisitHistory {
@@ -122,6 +126,17 @@ export interface VisitRecommendation {
   expectedRecoveryVolume?: number;
 }
 
+export interface RouteStop {
+  customer: Customer;
+  arrivalTime: string;
+  departureTime: string;
+  travelTimeFromPrev: number;
+  distanceFromPrev: number;
+  waitMinutes?: number;
+  expectedTimeSlot?: string;
+  timeWindowStatus?: "early_wait" | "on_time" | "late";
+}
+
 export interface RouteResult {
   minutes: number;
   distanceKm: number;
@@ -138,19 +153,7 @@ export interface RouteSegment {
   source: "tmap" | "fallback";
 }
 
-export interface RouteStop {
-  customer: Customer;
-  arrivalTime: string;
-  departureTime: string;
-  travelTimeFromPrev: number;
-  distanceFromPrev: number;
-}
-
-export interface ParsedDataset {
-  customers: Customer[];
-  visitHistory: VisitHistory[];
-  managerNames: string[];
-  minVisitDate?: string;
-  maxVisitDate?: string;
-  message: string;
+export interface LatLng {
+  lat: number;
+  lng: number;
 }
